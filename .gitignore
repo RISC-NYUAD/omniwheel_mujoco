@@ -1,2 +1,4 @@
 .vscode/**
 references/**
+__pycache__/
+*.pyc
