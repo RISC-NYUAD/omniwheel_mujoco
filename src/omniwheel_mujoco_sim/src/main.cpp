@@ -85,7 +85,6 @@ struct SimulationConfig {
   double motor_stall_torque_nm{7.1};
   double motor_no_load_speed_rad_s{70.0 * 2.0 * M_PI / 60.0};
   int encoder_ticks_per_rev{4096};
-  bool fixed_pendulum{false};
   bool print_scene_information{true};
 };
 
@@ -288,9 +287,6 @@ void loadConfig(const std::filesystem::path& config_file) {
   }
   if (cfg["encoder_ticks_per_rev"]) {
     g_config.encoder_ticks_per_rev = cfg["encoder_ticks_per_rev"].as<int>();
-  }
-  if (cfg["fixed_pendulum"]) {
-    g_config.fixed_pendulum = cfg["fixed_pendulum"].as<bool>();
   }
   if (cfg["print_scene_information"]) {
     g_config.print_scene_information = cfg["print_scene_information"].as<bool>();
@@ -674,40 +670,6 @@ class OmniwheelRosBridge : public rclcpp::Node {
     return clamp(torque, -available, available);
   }
 
-  void enforceFixedPendulum(mjModel* model, mjData* data, bool recompute) {
-    if (!g_config.fixed_pendulum) {
-      return;
-    }
-    if (!initialized_) {
-      initialize(model);
-    }
-
-    const int qpos = model->jnt_qposadr[pendulum_ball_joint_id_];
-    const int qvel = model->jnt_dofadr[pendulum_ball_joint_id_];
-    const auto zero_pendulum_state = [&]() {
-      data->qpos[qpos + 0] = 1.0;
-      data->qpos[qpos + 1] = 0.0;
-      data->qpos[qpos + 2] = 0.0;
-      data->qpos[qpos + 3] = 0.0;
-
-      data->qvel[qvel + 0] = 0.0;
-      data->qvel[qvel + 1] = 0.0;
-      data->qvel[qvel + 2] = 0.0;
-      data->qacc[qvel + 0] = 0.0;
-      data->qacc[qvel + 1] = 0.0;
-      data->qacc[qvel + 2] = 0.0;
-      data->qacc_warmstart[qvel + 0] = 0.0;
-      data->qacc_warmstart[qvel + 1] = 0.0;
-      data->qacc_warmstart[qvel + 2] = 0.0;
-    };
-
-    zero_pendulum_state();
-    if (recompute) {
-      mj_forward(model, data);
-      zero_pendulum_state();
-    }
-  }
-
   void publishClock(mjtNum sim_time) {
     rosgraph_msgs::msg::Clock clock_msg;
     clock_msg.clock = stampFromSimTime(sim_time);
@@ -942,10 +904,6 @@ class OmniwheelRosBridge : public rclcpp::Node {
   }
 
   std::array<double, 2> pendulumAngles() const {
-    if (g_config.fixed_pendulum) {
-      return {0.0, 0.0};
-    }
-
     const int qpos = g_model->jnt_qposadr[pendulum_ball_joint_id_];
     mjtNum quat[4] = {g_data->qpos[qpos + 0], g_data->qpos[qpos + 1], g_data->qpos[qpos + 2],
                       g_data->qpos[qpos + 3]};
@@ -960,10 +918,6 @@ class OmniwheelRosBridge : public rclcpp::Node {
   }
 
   std::array<double, 2> pendulumVelocities() const {
-    if (g_config.fixed_pendulum) {
-      return {0.0, 0.0};
-    }
-
     const int qvel = g_model->jnt_dofadr[pendulum_ball_joint_id_];
     return {-g_data->qvel[qvel + 2], -g_data->qvel[qvel + 0]};
   }
@@ -1101,12 +1055,10 @@ GLFWkeyfun g_simulate_key_callback = nullptr;
 
 void stepPhysics(mjModel* model, mjData* data) {
   if (g_bridge) {
-    g_bridge->enforceFixedPendulum(model, data, false);
     g_bridge->applyControls(model, data);
   }
   mj_step(model, data);
   if (g_bridge) {
-    g_bridge->enforceFixedPendulum(model, data, true);
     g_bridge->recordSensors();
     g_bridge->publishClock(data->time);
   }
@@ -1133,9 +1085,6 @@ void PhysicsLoop(mj::Simulate& sim) {
         g_model = mnew;
         g_data = dnew;
         mj_forward(g_model, g_data);
-        if (g_bridge) {
-          g_bridge->enforceFixedPendulum(g_model, g_data, true);
-        }
         free(g_ctrl_noise);
         g_ctrl_noise = static_cast<mjtNum*>(malloc(sizeof(mjtNum) * g_model->nu));
         mju_zero(g_ctrl_noise, g_model->nu);
@@ -1159,9 +1108,6 @@ void PhysicsLoop(mj::Simulate& sim) {
         g_model = mnew;
         g_data = dnew;
         mj_forward(g_model, g_data);
-        if (g_bridge) {
-          g_bridge->enforceFixedPendulum(g_model, g_data, true);
-        }
         free(g_ctrl_noise);
         g_ctrl_noise = static_cast<mjtNum*>(malloc(sizeof(mjtNum) * g_model->nu));
         mju_zero(g_ctrl_noise, g_model->nu);
@@ -1226,15 +1172,9 @@ void PhysicsLoop(mj::Simulate& sim) {
           sim.AddToHistory();
         }
       } else {
-        if (g_bridge) {
-          g_bridge->enforceFixedPendulum(g_model, g_data, false);
-        }
         mj_forward(g_model, g_data);
         if (sim.pause_update) {
           mju_copy(g_data->qacc_warmstart, g_data->qacc, g_model->nv);
-        }
-        if (g_bridge) {
-          g_bridge->enforceFixedPendulum(g_model, g_data, false);
         }
         sim.speed_changed = true;
       }
@@ -1252,9 +1192,6 @@ void PhysicsThread(mj::Simulate* sim, const char* filename) {
     if (g_data) {
       sim->Load(g_model, g_data, filename);
       mj_forward(g_model, g_data);
-      if (g_bridge) {
-        g_bridge->enforceFixedPendulum(g_model, g_data, true);
-      }
       free(g_ctrl_noise);
       g_ctrl_noise = static_cast<mjtNum*>(malloc(sizeof(mjtNum) * g_model->nu));
       mju_zero(g_ctrl_noise, g_model->nu);
@@ -1277,9 +1214,6 @@ void userKeyCallback(GLFWwindow* window, int key, int scancode, int act, int mod
   if (key == GLFW_KEY_BACKSPACE) {
     if (act == GLFW_PRESS && g_model && g_data) {
       mj_resetData(g_model, g_data);
-      if (g_bridge) {
-        g_bridge->enforceFixedPendulum(g_model, g_data, false);
-      }
       mj_forward(g_model, g_data);
     }
     return;
